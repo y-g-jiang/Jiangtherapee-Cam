@@ -20,6 +20,25 @@ final class JsrSfBurst {
     static final int N7_FRAME_COUNT = 20;
     private static final long MAX_RAW_BYTES = 320L * 1024 * 1024;
 
+    static final class N7MeteredExposure {
+        final ExposureMetering mode;
+        final AutoExposure requested, actual;
+        final RawHighlightMeter.Stats stats;
+        final int frames, forcedBaseIso;
+        final float focusDistance;
+
+        N7MeteredExposure(ExposureMetering mode, AutoExposure requested, AutoExposure actual,
+                          RawHighlightMeter.Stats stats, int frames, int forcedBaseIso, float focusDistance) {
+            this.mode = mode;
+            this.requested = requested;
+            this.actual = actual;
+            this.stats = stats;
+            this.frames = frames;
+            this.forcedBaseIso = forcedBaseIso;
+            this.focusDistance = focusDistance;
+        }
+    }
+
     static final class Frame {
         final ByteBuffer pixels;
         final File stored;
@@ -95,6 +114,7 @@ final class JsrSfBurst {
     private final long discardThrough;
     private final File spool;
     long submittedAt, firstStartedAt;
+    N7MeteredExposure n7MeteredExposure;
     AutoExposure n7UntrimmedExposure;
     Double n7AutoEv;
     float n7PreviewExposureScale = 1f;
@@ -157,10 +177,19 @@ final class JsrSfBurst {
     }
 
     static boolean supports(int format, int width, int height) {
-        if (width < 256 || height < 256 || (width & 1) != 0 || (height & 1) != 0) return false;
-        if (format != ImageFormat.RAW_SENSOR && (format != ImageFormat.RAW10 || width % 4 != 0)) return false;
+        return supportsInMemory(format, width, height, Runtime.getRuntime().maxMemory());
+    }
+
+    static boolean supportsInMemory(int format, int width, int height, long heapBytes) {
+        if (!supportsN7(format, width, height)) return false;
         long rowBytes = format == ImageFormat.RAW10 ? width / 4L * 5 : width * 2L;
-        return rowBytes * height * FRAME_COUNT <= Math.min(MAX_RAW_BYTES, Runtime.getRuntime().maxMemory() / 2);
+        return rowBytes * height * FRAME_COUNT <= Math.min(MAX_RAW_BYTES, heapBytes / 2);
+    }
+
+    // N7 spools each frame to disk; its space check runs in prepareSpool, not against the Java heap.
+    static boolean supportsN7(int format, int width, int height) {
+        return width >= 256 && height >= 256 && (width & 1) == 0 && (height & 1) == 0
+                && (format == ImageFormat.RAW_SENSOR || (format == ImageFormat.RAW10 && width % 4 == 0));
     }
 
     void image(Image image) throws IOException {

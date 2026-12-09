@@ -7,9 +7,18 @@ final class AutoExposure {
     final long shutterNs;
     final int iso;
 
-    private AutoExposure(long shutterNs, int iso) {
+    AutoExposure(long shutterNs, int iso) {
         this.shutterNs = shutterNs;
         this.iso = iso;
+    }
+
+    // Camera2 has no calibrated base-ISO key. Use the lowest sensitivity in the advertised analog range.
+    static int baseIso(int minimum, Integer analogMaximum) {
+        return minimum > 0 && analogMaximum != null && analogMaximum >= minimum ? minimum : 0;
+    }
+
+    static long shutterAtIso(long time, int requestedIso, int fixedIso, long minimum, long maximum) {
+        return Math.max(minimum, Math.min(maximum, Math.round(time * (double) requestedIso / fixedIso)));
     }
 
     static float equivalentOrDefault(float equivalentMm) {

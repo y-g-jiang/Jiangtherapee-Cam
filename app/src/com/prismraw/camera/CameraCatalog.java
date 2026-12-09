@@ -90,10 +90,23 @@ final class CameraCatalog {
                     && route.dcgModes.stream().anyMatch(mode -> mode.id().equals(output.dcg.id()))));
     }
 
-    static boolean supportsBurst(CameraEngine.Lens lens) {
+    static boolean supportsN7(CameraEngine.Lens lens, Stream stream, Output output) {
+        return lens.manual() && output.dcg == null && output.profile == null && !stream.highResolution()
+                && JsrSfBurst.supportsN7(stream.format, stream.raw.getWidth(), stream.raw.getHeight());
+    }
+
+    static boolean supportsN7Output(CameraEngine.Lens lens, Output output) {
         for (CameraEngine.Lens route = lens; route != null; route = route.alternative) {
-            if (route.manual() && route.streams.stream().anyMatch(stream -> !stream.highResolution()
-                    && JsrSfBurst.supports(stream.format, stream.raw.getWidth(), stream.raw.getHeight()))) return true;
+            for (Stream stream : route.streams)
+                if (supports(route, stream, output) && supportsN7(route, stream, output)) return true;
+        }
+        return false;
+    }
+
+    static boolean supportsDefaultVivoBurst(CameraEngine.Lens lens) {
+        for (CameraEngine.Lens route = lens; route != null; route = route.alternative) {
+            for (Stream stream : route.streams)
+                if (supports(route, stream, Output.DEFAULT) && supportsVivoBurst(route, stream)) return true;
         }
         return false;
     }
@@ -221,18 +234,27 @@ final class CameraCatalog {
                 (float)(43.2666*focal/Math.hypot(size.getWidth(),size.getHeight()));
     }
     static boolean has(int[] values,int value){if(values!=null)for(int v:values)if(v==value)return true;return false;}
-    static boolean houji(){return "xiaomi".equalsIgnoreCase(Build.MANUFACTURER)&&"houji".equals(Build.DEVICE);}
-    private static void add(CameraManager manager,String id,String parent,Integer parentFacing,Map<String,CameraEngine.Lens> lenses,JSONArray record){
+    private static CameraCharacteristics queryMetadata(CameraManager manager,String id,boolean expected){
+        try{return manager.getCameraCharacteristics(id);}
+        catch(IllegalArgumentException|SecurityException e){
+            if(expected)android.util.Log.w("JCam","Camera2 metadata inaccessible: "+id,e);
+        }catch(CameraAccessException e){
+            android.util.Log.w("JCam","Camera2 metadata unavailable: "+id,e);
+        }
+        return null;
+    }
+
+    private static void add(CameraTopology.Route route,CameraCharacteristics c,CameraCharacteristics owner,
+                            Map<String,CameraEngine.Lens> lenses,JSONArray record){
+        String id=route.id,parent=route.owner;
         try{
-            CameraCharacteristics c=manager.getCameraCharacteristics(id);
             Integer facing=c.get(CameraCharacteristics.LENS_FACING);
-            if(facing==null)facing=parentFacing;
+            if(facing==null&&!id.equals(parent))facing=owner.get(CameraCharacteristics.LENS_FACING);
             if(facing==null||(facing!=CameraCharacteristics.LENS_FACING_BACK&&facing!=CameraCharacteristics.LENS_FACING_FRONT))return;
             Integer cfa=c.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT);
             if(cfa==null||cfa<0||cfa>3)return;
             StreamConfigurationMap map=c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
             if(map==null)return;
-            CameraCharacteristics owner = id.equals(parent) ? c : manager.getCameraCharacteristics(parent);
             Size[] previews=map.getOutputSizes(SurfaceTexture.class);
             if((previews==null||previews.length==0)&&!id.equals(parent)){
                 StreamConfigurationMap ownerMap=owner.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
@@ -260,7 +282,8 @@ final class CameraCatalog {
                         &&s.raw.getWidth()==4080&&s.raw.getHeight()==3060?0:1));
             }
             float[] f=c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
-            CameraEngine.Lens lens=new CameraEngine.Lens(id,parent,c,owner,streams,f==null||f.length==0?0:f[0],facing);
+            CameraEngine.Lens lens=new CameraEngine.Lens(id,parent,c,owner,streams,f==null||f.length==0?0:f[0],
+                    facing,route.listedOwner);
             CameraEngine.Lens previous=lenses.get(id);
             if(previous==null)lenses.put(id,lens);
             else {
@@ -285,6 +308,7 @@ final class CameraCatalog {
                 else dcgWords.put(dcg.word);
             }
             record.put(new JSONObject().put("id",id).put("openId",parent).put("route",id.equals(parent)?"direct":"physical")
+                .put("listedOwner",route.listedOwner)
                 .put("size",first.raw.toString()).put("format",first.format).put("combinations",streams.size())
                 .put("rawStreams",streamOptions)
                 .put("hardwareRemosaic",streams.stream().anyMatch(stream -> stream.remosaic)).put("dcgWords",dcgWords).put("reportedDcgWords",reportedDcgWords)
@@ -294,38 +318,52 @@ final class CameraCatalog {
                 .put("vendorRequestKeys",new JSONArray(CameraProfile.vendorNames(owner,false)))
                 .put("vendorSessionKeys",new JSONArray(CameraProfile.vendorNames(owner,true)))
                 .put("facing",facing).put("cfa",cfa).put("equivalentMm",lens.equivalent).put("manual",lens.manual()));
-        }catch(CameraAccessException|RuntimeException|JSONException e){
+        }catch(RuntimeException|JSONException e){
             android.util.Log.w("JCam","Camera2 metadata unavailable: "+parent+" / "+id,e);
         }
     }
-    static ArrayList<CameraEngine.Lens> discover(CameraManager m,JSONArray record)throws CameraAccessException{
-        String[] ids=m.getCameraIdList();Map<String,CameraEngine.Lens> lenses=new LinkedHashMap<>();
-        Set<String> listed=new HashSet<>(Arrays.asList(ids));
-        for(String id:ids)add(m,id,id,null,lenses,record);
-        if(houji())for(String id:new String[]{"2","3","4"})add(m,id,id,null,lenses,record);
-        for(String parent:ids)try{
-            CameraCharacteristics c=m.getCameraCharacteristics(parent);
-            if(has(c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES),CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA)) {
-                for(String physical:new TreeSet<>(c.getPhysicalCameraIds())) {
-                    if(listed.contains(physical))add(m,physical,physical,c.get(CameraCharacteristics.LENS_FACING),lenses,record);
-                    add(m,physical,parent,c.get(CameraCharacteristics.LENS_FACING),lenses,record);
-                }
-            }
-        }catch(CameraAccessException|RuntimeException ignored){}
+    static ArrayList<CameraEngine.Lens> discover(CameraManager manager,String[] ids,JSONArray record){
+        Set<String> listed=new LinkedHashSet<>(Arrays.asList(ids));
+        Map<String,CameraCharacteristics> metadata=new HashMap<>();
+        Map<String,Set<String>> physicalByCamera=new LinkedHashMap<>();
+        for(String id:listed) readTopology(manager,id,true,metadata,physicalByCamera);
+        // Camera2 documents numeric built-in IDs, but some vendor stacks omit usable IDs.
+        // Metadata only: never open speculative IDs at startup, and never stop at a gap.
+        for(int i=0;i<CameraTopology.BUILT_IN_PROBE_LIMIT;i++){
+            String id=Integer.toString(i);
+            if(!listed.contains(id))readTopology(manager,id,false,metadata,physicalByCamera);
+        }
+        Map<String,CameraEngine.Lens> lenses=new LinkedHashMap<>();
+        for(CameraTopology.Route route:CameraTopology.routes(listed,physicalByCamera)){
+            if(!metadata.containsKey(route.id))metadata.put(route.id,queryMetadata(manager,route.id,true));
+            CameraCharacteristics sensor=metadata.get(route.id),owner=metadata.get(route.owner);
+            if(sensor!=null&&owner!=null)add(route,sensor,owner,lenses,record);
+        }
         ArrayList<CameraEngine.Lens> out=new ArrayList<>(lenses.values());
         out.sort(Comparator.comparingInt((CameraEngine.Lens l)->l.frontFacing?1:0)
                 .thenComparingDouble(l->l.equivalent>0?l.equivalent:1000+l.focal));
         return out;
     }
+
+    private static void readTopology(CameraManager manager,String id,boolean listed,
+                                     Map<String,CameraCharacteristics> metadata,Map<String,Set<String>> physicalByCamera){
+        CameraCharacteristics c=queryMetadata(manager,id,listed);
+        metadata.put(id,c);
+        if(c==null)return;
+        Set<String> physical=has(c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES),
+                CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA)
+                ?new TreeSet<>(c.getPhysicalCameraIds()):Collections.emptySet();
+        physicalByCamera.put(id,physical);
+    }
+
     static int main(List<CameraEngine.Lens> lenses){
-        int best=0;double nearest=Double.MAX_VALUE;
+        int best=-1;
         for(int i=0;i<lenses.size();i++){
-            CameraEngine.Lens l=lenses.get(i);
-            if(l.frontFacing)continue;
-            if(houji()&&"2".equals(l.id))return i;
-            double score=l.equivalent>0?Math.abs(Math.log(l.equivalent/26.0)):100;
-            if(score<nearest){nearest=score;best=i;}
+            CameraEngine.Lens lens=lenses.get(i);
+            if(lens.frontFacing)continue;
+            if(best<0||CameraTopology.preferMain(lens.listedOwner,lens.equivalent,
+                    lenses.get(best).listedOwner,lenses.get(best).equivalent))best=i;
         }
-        return best;
+        return Math.max(best,0);
     }
 }

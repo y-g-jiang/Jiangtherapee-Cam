@@ -65,6 +65,11 @@ static inline float2 n7v5_flow_at(__global const float2 *flow, uint f, float gx_
     return top * (1.0f - ay) + bot * ay;
 }
 
+// Packed raw rows retain their original sensor coordinates and Bayer phases.
+static inline uint n7v5_raw_index(uint4 window, uint f, uint x, uint y) {
+    return (f * window.w + (y - window.y)) * window.z + (x - window.x);
+}
+
 // -----------------------------------------------------------------------------
 // Stage 2a: Separable 9x9 valid-tap box lowpass (radius=4 packed cells)
 // -----------------------------------------------------------------------------
@@ -72,6 +77,7 @@ typedef struct {
     uint4 image;    // (W, H, F, 0)
     int4 region;    // (scx0, scy0, sc_w, sc_h)
     int4 hregion;   // (hy0, h_rows, 0, 0)
+    uint4 raw_window;
 } N7V5LowpassParams;
 
 __kernel void n7v5_lowpass_h(__global const float *raw,
@@ -87,7 +93,7 @@ __kernel void n7v5_lowpass_h(__global const float *raw,
     uint F = p.image.z;
     if (lx >= sc_w || ly >= h_rows || fp >= F * 4) return;
 
-    uint W = p.image.x, H = p.image.y;
+    uint W = p.image.x;
     int sw = (int)(W >> 1);
     uint f = fp >> 2;
     uint phase = fp & 3u;
@@ -96,13 +102,13 @@ __kernel void n7v5_lowpass_h(__global const float *raw,
 
     int gy = p.hregion.x + (int)(ly);
     int gx = p.region.x + (int)(lx);
-    uint row_base = (f * H + (uint)(gy) * 2u + py) * W;
+    uint row_base = n7v5_raw_index(p.raw_window, f, p.raw_window.x, (uint)gy * 2u + py);
 
     float sum_val = 0.0f;
     float sum_valid = 0.0f;
     for (int dx = -4; dx <= 4; ++dx) {
         int rx = clamp(gx + dx, 0, sw - 1);
-        uint idx = row_base + (uint)(rx) * 2u + px;
+        uint idx = row_base + ((uint)rx * 2u + px - p.raw_window.x);
         uchar k = kinds[idx];
         if (k <= 2) {
             sum_val += raw[idx];
@@ -144,12 +150,13 @@ __kernel void n7v5_lowpass_v(__global const float2 *horiz,
 // Stage 2b: 17-channel FrameCheck inputs + per-frame availability/censoring
 // -----------------------------------------------------------------------------
 typedef struct {
-    uint4 image;        // (W, H, F, 0)
+    uint4 image;        // (W, H, F, uniform_reliability)
     uint4 flow_grid;    // (GW, GH, full_W, full_H)
     uint4 fc_window;    // (cx0, cy0, fw, fh) in packed cells
     uint4 q_local;      // (q_lx0, q_ly0, q_pw, q_ph) query slice inside fc_window
     int4 exp_origin;    // (scx0, scy0, sc_w, sc_h) expected buffer origin & dims
     uint4 order;        // canonical_cfa_order: [red, red^1, blue^1, blue]
+    uint4 raw_window;
 } N7V5FrameInputsParams;
 
 typedef struct {
@@ -197,7 +204,7 @@ static inline void n7v5_frame_inputs_impl(__global const float *raw,
     for (uint ph = 0; ph < 4; ++ph) {
         uint py = ph >> 1;
         uint px = ph & 1u;
-        uint r_idx = (ny + py) * W + (nx + px);
+        uint r_idx = n7v5_raw_index(p.raw_window, 0, nx + px, ny + py);
         uchar rk = kinds[r_idx];
         ref_kind[ph] = rk;
         bool rv = (rk <= 2);
@@ -208,10 +215,10 @@ static inline void n7v5_frame_inputs_impl(__global const float *raw,
         uint e_idx = (ph * (uint)(sc_h) + (uint)(cy - scy0)) * (uint)(sc_w) + (uint)(cx - scx0);
         base[ph] = expected[e_idx];
 
-        uint idx_r = ((uint)(cy) * 2u + py) * W + ((uint)(cxr) * 2u + px);
-        uint idx_l = ((uint)(cy) * 2u + py) * W + ((uint)(cxl) * 2u + px);
-        uint idx_d = ((uint)(cyd) * 2u + py) * W + ((uint)(cx) * 2u + px);
-        uint idx_u = ((uint)(cyu) * 2u + py) * W + ((uint)(cx) * 2u + px);
+        uint idx_r = n7v5_raw_index(p.raw_window, 0, (uint)cxr * 2u + px, ny + py);
+        uint idx_l = n7v5_raw_index(p.raw_window, 0, (uint)cxl * 2u + px, ny + py);
+        uint idx_d = n7v5_raw_index(p.raw_window, 0, nx + px, (uint)cyd * 2u + py);
+        uint idx_u = n7v5_raw_index(p.raw_window, 0, nx + px, (uint)cyu * 2u + py);
         float vr = (kinds[idx_r] <= 2) ? 1.0f : 0.0f;
         float vl = (kinds[idx_l] <= 2) ? 1.0f : 0.0f;
         float vd = (kinds[idx_d] <= 2) ? 1.0f : 0.0f;
@@ -291,7 +298,7 @@ static inline void n7v5_frame_inputs_impl(__global const float *raw,
                 bool inside = (ix >= 0 && ix < sw && iy >= 0 && iy < sh);
                 int c_ix = clamp(ix, 0, sw - 1);
                 int c_iy = clamp(iy, 0, sh - 1);
-                uint raw_idx = (f * H + (uint)(c_iy) * 2u + py) * W + ((uint)(c_ix) * 2u + px);
+                uint raw_idx = n7v5_raw_index(p.raw_window, f, (uint)c_ix * 2u + px, (uint)c_iy * 2u + py);
                 uchar k = kinds[raw_idx];
                 bool valid = inside && (k <= 2);
                 float share = valid ? tap_w[t] : 0.0f;
@@ -348,7 +355,7 @@ static inline void n7v5_frame_inputs_impl(__global const float *raw,
                                   avail_p[2] * (ref_valid[2] ? 1.0f : 0.0f) +
                                   avail_p[3] * (ref_valid[3] ? 1.0f : 0.0f));
             bool has_paired = (mask > 0.0f);
-            float rel = clamp(reliability[(f * (uint)(sh) + (uint)(cy)) * (uint)(sw) + (uint)(cx)], 0.0f, 1.0f);
+            float rel = p.image.w ? 1.0f : clamp(reliability[(f * (uint)sh + (uint)cy) * (uint)sw + (uint)cx], 0.0f, 1.0f);
 
             float2 f_center = n7v5_flow_at(flow, f, fx_c, fy_c, GH, GW);
             float2 f_dx = n7v5_flow_at(flow, f, fx_c + 8.0f, fy_c, GH, GW)
@@ -425,6 +432,7 @@ typedef struct {
     uint4 query;    // (qx, qy, qw, qh) in native pixels
     uint4 map_org;  // (fx, fy, 0, 0) map_origin in native pixels
     uint4 cfa;      // physical phase -> RGB channel (0,1,2)
+    uint4 raw_window;
 } N7V5UnfoldParams;
 
 #pragma OPENCL FP_CONTRACT OFF
@@ -593,13 +601,14 @@ __kernel void n7v5_unfold(__global const float *raw,
             const int y = by + dy;
             if (y < 0 || y >= (int)H) continue;
             const float oy = (float)y - sy;
-            const uint row = (f * H + (uint)y) * W;
-            const uchar4 flags = interior_x ? vload4(0, kinds + row + x.s0)
-                           : (uchar4)(kinds[row + safe_x.s0], kinds[row + safe_x.s1],
-                                      kinds[row + safe_x.s2], kinds[row + safe_x.s3]);
-            const float4 values = interior_x ? vload4(0, raw + row + x.s0)
-                           : (float4)(raw[row + safe_x.s0], raw[row + safe_x.s1],
-                                      raw[row + safe_x.s2], raw[row + safe_x.s3]);
+            const uint row = n7v5_raw_index(p.raw_window, f, p.raw_window.x, (uint)y);
+            const int4 local_x = safe_x - (int)p.raw_window.x;
+            const uchar4 flags = interior_x ? vload4(0, kinds + row + local_x.s0)
+                           : (uchar4)(kinds[row + local_x.s0], kinds[row + local_x.s1],
+                                      kinds[row + local_x.s2], kinds[row + local_x.s3]);
+            const float4 values = interior_x ? vload4(0, raw + row + local_x.s0)
+                           : (float4)(raw[row + local_x.s0], raw[row + local_x.s1],
+                                      raw[row + local_x.s2], raw[row + local_x.s3]);
             const int4 flags_i = convert_int4(flags);
             const int4 valid = inside_x & (flags_i <= 2);
             const float4 weights = select((float4)(0.f),
@@ -770,12 +779,13 @@ typedef struct {
     uint4 dims;      // (pw, ph, pw_pad, ph_pad) in packed cells
     uint4 image;     // (W, H, F, lowpass_radius)
     uint4 query;     // (qx, qy, q_fc_lx0, q_fc_ly0) qx/qy native; q_fc_l* in map cells
-    uint4 map_dims;  // (map_fw, map_fh, frame_check_enabled, 0)
+    uint4 map_dims;  // (map_fw, map_fh, frame_check_enabled, uniform_reliability)
     uint4 cfa;       // physical phase -> RGB (0,1,2)
     uint4 order;     // canonical_cfa_order: [red, red^1, blue^1, blue]
     float4 alpha_rgb;// (aR, aG, aB, alpha_bar)
     float4 beta_rgb; // (bR, bG, bB, beta_bar)
     float4 white;    // (wR, wG, wB, 0)
+    uint4 raw_window;
 } N7V5NormParams;
 
 __kernel void n7v5_norm_pack(__global const float *physical,
@@ -1004,7 +1014,7 @@ static inline void n7v5_norm_auxiliary_impl(__global const float *raw,
         uint ph_idx = n7v5_u4(p.order, k);
         uint py = ph_idx >> 1;
         uint px = ph_idx & 1u;
-        uint r_idx = (gcy * 2u + py) * W + (gcx * 2u + px);
+        uint r_idx = n7v5_raw_index(p.raw_window, 0, gcx * 2u + px, gcy * 2u + py);
         uchar rk = kinds[r_idx];
         uint col = n7v5_u4(p.cfa, ph_idx);
         aux[k] = (rk <= 2) ? ((raw[r_idx] - n7v5_f3(base_rgb, col)) / amp) : 0.0f;
@@ -1042,7 +1052,7 @@ static inline void n7v5_norm_auxiliary_impl(__global const float *raw,
             conf_f = confidence[(f - 1u) * map_plane + mpos];
         }
         support += avail_col * conf_f;
-        rel_sum += clamp(reliability[(f * sh + gcy) * sw + gcx], 0.0f, 1.0f);
+        rel_sum += p.map_dims.w ? 1.0f : clamp(reliability[(f * sh + gcy) * sw + gcx], 0.0f, 1.0f);
     }
 
     float cens_phase[4];

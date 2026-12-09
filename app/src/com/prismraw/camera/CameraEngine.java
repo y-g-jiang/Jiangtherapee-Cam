@@ -39,18 +39,23 @@ final class CameraEngine {
         void n7Fallback(N7Htp.Fallback fallback);
         void n7Finished(String message, android.net.Uri result);
     }
+    enum PointFocusState { SEARCHING, FOCUSED, UNFOCUSED, UNAVAILABLE }
+
     private static final class TapFocus {
         final MeteringRectangle[] region;
-        final Consumer<Boolean> result;
-        final long startedAt = SystemClock.elapsedRealtime();
-        long triggerFrame = Long.MAX_VALUE;
-        boolean scanning = true;
-        Integer lastState;
+        final Consumer<PointFocusState> result;
+        final int mode;
+        long firstFrame = Long.MAX_VALUE;
+        boolean waiting = true;
+        PointFocusState state;
 
-        TapFocus(MeteringRectangle region, Consumer<Boolean> result) {
+        TapFocus(MeteringRectangle region, int mode, Consumer<PointFocusState> result) {
             this.region = new MeteringRectangle[]{region};
+            this.mode = mode;
             this.result = result;
         }
+
+        boolean continuous() { return mode != CaptureRequest.CONTROL_AF_MODE_AUTO; }
     }
     private static final class FocusHold {
         final float distance;
@@ -67,8 +72,9 @@ final class CameraEngine {
         final Set<String> physicalRequestKeys;
         final Set<String> vendorRequestKeys, vendorSessionKeys;
         final boolean disableLoficForDcg;
-        final boolean frontFacing;
-        Lens(String id,String openId,CameraCharacteristics c,CameraCharacteristics owner,List<CameraCatalog.Stream> streams,float focal,int facing){this.id=id;this.openId=openId;this.equivalent=CameraCatalog.equivalent(c,focal);characteristics=c;this.streams=streams;this.focal=focal;
+        final boolean frontFacing, listedOwner;
+        Lens(String id,String openId,CameraCharacteristics c,CameraCharacteristics owner,List<CameraCatalog.Stream> streams,float focal,int facing,boolean listedOwner){this.id=id;this.openId=openId;this.equivalent=CameraCatalog.equivalent(c,focal);characteristics=c;this.streams=streams;this.focal=focal;
+            this.listedOwner=listedOwner;
             frontFacing=facing==CameraCharacteristics.LENS_FACING_FRONT;
             requestKeys=new HashSet<>(owner.getAvailableCaptureRequestKeys());
             vendorRequestKeys=new HashSet<>(CameraProfile.vendorNames(owner,false));
@@ -78,9 +84,14 @@ final class CameraEngine {
                     VendorDcg.names(owner.getAvailablePhysicalCameraRequestKeys());
             disableLoficForDcg=!dcgModes.isEmpty()&&VendorDcg.canDisableLofic(owner);
         }
-        String label(){if(frontFacing)return "前置 "+id;if(CameraCatalog.houji()){if(id.equals("3"))return "超广";if(id.equals("2"))return "主摄";if(id.equals("4"))return "长焦";}return equivalent>0?String.format(Locale.US,"%.0f mm",equivalent):String.format(Locale.US,"相机 %s",id);}
+        String label(){if(frontFacing)return "前置 "+id;return equivalent>0?String.format(Locale.US,"%.0f mm",equivalent):String.format(Locale.US,"相机 %s",id);}
         boolean manual(){return requestKeys.contains(CaptureRequest.SENSOR_EXPOSURE_TIME)&&requestKeys.contains(CaptureRequest.SENSOR_SENSITIVITY)
                 &&requestKeys.contains(CaptureRequest.CONTROL_AE_MODE)&&characteristics.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)!=null&&characteristics.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)!=null&&has(characteristics.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES),CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR);}
+        int baseIso() {
+            Range<Integer> range=characteristics.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE);
+            return !manual()?0:AutoExposure.baseIso(range.getLower(),
+                    characteristics.get(CameraCharacteristics.SENSOR_MAX_ANALOG_SENSITIVITY));
+        }
         long maxShutter(){
             Range<Long> r=characteristics.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE);
             return r==null?MAX_MANUAL_SHUTTER_NS:r.clamp(MAX_MANUAL_SHUTTER_NS);
@@ -104,13 +115,17 @@ final class CameraEngine {
             return best;
         }
         float maxDiopters(){if(!requestKeys.contains(CaptureRequest.LENS_FOCUS_DISTANCE))return 0;Float v=characteristics.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE);return v==null?0:v;}
-        boolean supportsTapFocus(){
+        int pointFocusMode(){
             Integer regions=characteristics.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF);
-            return regions!=null && regions>0 &&
-                    has(characteristics.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES),CaptureRequest.CONTROL_AF_MODE_AUTO) &&
-                    requestKeys.contains(CaptureRequest.CONTROL_AF_TRIGGER) &&
-                    requestKeys.contains(CaptureRequest.CONTROL_AF_MODE) &&
-                    requestKeys.contains(CaptureRequest.CONTROL_AF_REGIONS);
+            if(regions==null || regions<=0 || !requestKeys.contains(CaptureRequest.CONTROL_AF_MODE)
+                    || !requestKeys.contains(CaptureRequest.CONTROL_AF_REGIONS))
+                return CaptureRequest.CONTROL_AF_MODE_OFF;
+            int[] modes=characteristics.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES);
+            if(has(modes,CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE))return CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE;
+            if(has(modes,CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO))return CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO;
+            if(has(modes,CaptureRequest.CONTROL_AF_MODE_AUTO) && requestKeys.contains(CaptureRequest.CONTROL_AF_TRIGGER))
+                return CaptureRequest.CONTROL_AF_MODE_AUTO;
+            return CaptureRequest.CONTROL_AF_MODE_OFF;
         }
     }
     final ArrayList<Lens> lenses=new ArrayList<>();
@@ -130,7 +145,8 @@ final class CameraEngine {
     private CameraCatalog.Stream activeStream;
     volatile boolean jpegMode,instant5000K;volatile int deviceDegrees;private InstantWhiteBalance fixedWhite;
     private boolean instantStyle, repeatingUsedInstant5000K;
-    volatile boolean jsrSfAvailable, vivoHdrAvailable, nightAvailable;
+    volatile boolean n7Available, vivoHdrAvailable, nightAvailable;
+    private boolean jsrSfAvailable;
     private volatile boolean burstWriting;
     private Image pendingImage,pendingLowGain;private CaptureResult pendingResult;
     private TotalCaptureResult remosaicInputResult;
@@ -138,12 +154,15 @@ final class CameraEngine {
     private boolean remosaicSubmitted;
     private int iso=100,ev=0;private long exposure=10000000L;private boolean manual,awbLock;
     private boolean metered;private int observedIso=100;private long observedExposure=10000000;private float observedFocus;private long lastUi,lastExposureAudit;
+    private ExposureMetering meteringMode=ExposureMetering.STANDARD;
+    private boolean forceBaseIso;
+    private HighlightCapture highlightCapture;
     private int observedFlickerHz;
     private Rect focusCrop;
     private TapFocus tapFocus;
     private FocusHold focusHold;
     private Runnable shotAfterFocus;
-    private final Runnable focusTimeout = () -> finishTapFocus(false);
+    private final Runnable focusTimeout = this::pointFocusTimedOut;
     private final Runnable focusSettleTimeout = this::focusDidNotSettle;
     private final Runnable captureTimeout=()->failCapture("拍摄超时，请重试");
     private long pendingJsrSfShutterAt, minBurstFrameDuration;
@@ -163,14 +182,15 @@ final class CameraEngine {
     private void discover()throws Exception{
         JSONObject audit=new JSONObject();audit.put("model",Build.MODEL);audit.put("manufacturer",Build.MANUFACTURER);audit.put("sdk",Build.VERSION.SDK_INT);
         JSONArray cameras=new JSONArray();
-        lenses.addAll(CameraCatalog.discover(manager,cameras));
-        audit.put("listedCameraIds",new JSONArray(Arrays.asList(manager.getCameraIdList())));
+        String[] listed=manager.getCameraIdList();
+        lenses.addAll(CameraCatalog.discover(manager,listed,cameras));
+        audit.put("listedCameraIds",new JSONArray(Arrays.asList(listed)));
         audit.put("cameras",cameras);RawStore.audit(context,"capabilities.json",audit);
         android.util.Log.i("JCamCapabilities","listedCameraIds="+audit.getJSONArray("listedCameraIds"));
         for(int i=0;i<cameras.length();i++){
             JSONObject camera=cameras.getJSONObject(i);
             JSONObject entry=new JSONObject();
-            for(String key:new String[]{"id","openId","route","rawStreams","hardwareRemosaic","dcgWords","reportedDcgWords","loficSessionRequest","physicalCameraIds","cfa"})
+            for(String key:new String[]{"id","openId","route","listedOwner","rawStreams","hardwareRemosaic","dcgWords","reportedDcgWords","loficSessionRequest","physicalCameraIds","cfa"})
                 if(camera.has(key))entry.put(key,camera.get(key));
             android.util.Log.i("JCamCapabilities",entry.toString());
         }
@@ -261,6 +281,7 @@ final class CameraEngine {
             Log.w("JCamCamera", "Permission denied for camera " + selected.openId, e);
             stopOpening("打开失败：请允许 JCam 使用相机");
         }catch(RuntimeException e){closeWorker();status("打开失败："+e.getMessage(),false);}
+
     }
     private void recoverOpenRoute(SurfaceTexture texture,String message){
         if(lens.alternative!=null) routeFailed(texture,message);
@@ -281,7 +302,8 @@ final class CameraEngine {
         Runnable reopen=()->{
             if(token==generation)openWorker(selected,texture);
         };
-        if(!waitForAvailability){
+        // An unlisted owner may never receive an availability callback.
+        if(!waitForAvailability||!selected.listedOwner){
             openRetry=reopen;
             worker.postDelayed(openRetry,OPEN_RETRY_DELAY_MS);
             return;
@@ -402,12 +424,13 @@ final class CameraEngine {
                         apply(repeating);session.setRepeatingRequest(repeating.build(),previewCallback,worker);ready=true;
                         jsrSfAvailable = lens.manual() && !jpegMode && !stream.highResolution() && output.dcg==null && output.profile==null &&
                             JsrSfBurst.supports(stream.format, actualSize.getWidth(), actualSize.getHeight());
+                        n7Available = !jpegMode && CameraCatalog.supportsN7(lens, stream, output);
                         boolean plainRaw = !jpegMode && output.dcg == null && output.profile == null;
                         vivoHdrAvailable = plainRaw && CameraCatalog.supportsVivoBurst(lens, stream)
                                 && VivoAihdr.available(context);
                         nightAvailable = plainRaw && CameraCatalog.supportsNight(lens, stream)
                                 && VivoNight.available(context);
-                        if (jsrSfAvailable || vivoHdrAvailable || nightAvailable) {
+                        if (n7Available || jsrSfAvailable || vivoHdrAvailable || nightAvailable) {
                             android.hardware.camera2.params.StreamConfigurationMap map =
                                 lens.characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
                             try {
@@ -492,7 +515,8 @@ final class CameraEngine {
         setIfAvailable(request,CaptureRequest.CONTROL_MODE,CaptureRequest.CONTROL_MODE_AUTO);
         if(manual&&lens.manual()){
             request.set(CaptureRequest.CONTROL_AE_MODE,CaptureRequest.CONTROL_AE_MODE_OFF);
-            request.set(CaptureRequest.SENSOR_SENSITIVITY,iso);request.set(CaptureRequest.SENSOR_EXPOSURE_TIME,exposure);
+            request.set(CaptureRequest.SENSOR_SENSITIVITY,stillIso(iso));
+            request.set(CaptureRequest.SENSOR_EXPOSURE_TIME,exposure);
         }else{
             if(!lens.manual()){
                 Range<Integer> fps=lens.limitedAeFps();
@@ -502,7 +526,7 @@ final class CameraEngine {
         }
         int[] af=lens.characteristics.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES);
         if(focusHold!=null)applyFixedFocus(request,focusHold.distance);
-        else if(tapFocus!=null)setIfAvailable(request,CaptureRequest.CONTROL_AF_MODE,CaptureRequest.CONTROL_AF_MODE_AUTO);
+        else if(tapFocus!=null)setIfAvailable(request,CaptureRequest.CONTROL_AF_MODE,tapFocus.mode);
         else if(has(af,CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE))setIfAvailable(request,CaptureRequest.CONTROL_AF_MODE,CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
         else if(has(af,CaptureRequest.CONTROL_AF_MODE_AUTO))setIfAvailable(request,CaptureRequest.CONTROL_AF_MODE,CaptureRequest.CONTROL_AF_MODE_AUTO);
         else setIfAvailable(request,CaptureRequest.CONTROL_AF_MODE,CaptureRequest.CONTROL_AF_MODE_OFF);
@@ -541,9 +565,11 @@ final class CameraEngine {
     }
     private final CameraCaptureSession.CaptureCallback previewCallback=new CameraCaptureSession.CaptureCallback(){
         @Override public void onCaptureStarted(CameraCaptureSession s,CaptureRequest req,long timestamp,long frameNumber) {
-            if(s==session && tapFocus!=null && req.getTag()==tapFocus &&
-                    Objects.equals(req.get(CaptureRequest.CONTROL_AF_TRIGGER),CaptureRequest.CONTROL_AF_TRIGGER_START))
-                tapFocus.triggerFrame=frameNumber;
+            TapFocus tap=tapFocus;
+            if(s!=session || tap==null || req.getTag()!=tap || tap.firstFrame!=Long.MAX_VALUE)return;
+            Integer trigger=req.get(CaptureRequest.CONTROL_AF_TRIGGER);
+            if(tap.continuous() ? !Objects.equals(trigger,CaptureRequest.CONTROL_AF_TRIGGER_CANCEL)
+                    : Objects.equals(trigger,CaptureRequest.CONTROL_AF_TRIGGER_START))tap.firstFrame=frameNumber;
         }
         public void onCaptureCompleted(CameraCaptureSession s,CaptureRequest req,TotalCaptureResult result){
             if(s!=session)return;
@@ -567,16 +593,10 @@ final class CameraEngine {
             Integer lensState=meter.get(CaptureResult.LENS_STATE);
             if(lensState==null)lensState=result.get(CaptureResult.LENS_STATE);
             if(focusHold!=null && req.getTag()==focusHold)observeFocusHold(meter,f,lensState);
-            if(tapFocus!=null && tapFocus.scanning && req.getTag()==tapFocus && result.getFrameNumber()>=tapFocus.triggerFrame) {
+            if(tapFocus!=null && req.getTag()==tapFocus && result.getFrameNumber()>=tapFocus.firstFrame) {
                 Integer state=meter.get(CaptureResult.CONTROL_AF_STATE);
                 if(state==null)state=result.get(CaptureResult.CONTROL_AF_STATE);
-                tapFocus.lastState=state;
-                if(Objects.equals(state,CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED)
-                        && !Objects.equals(lensState,CaptureResult.LENS_STATE_MOVING)) {
-                    finishTapFocus(true);
-                } else if(Objects.equals(state,CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED)) {
-                    finishTapFocus(false);
-                }
+                observePointFocus(state,lensState);
             }
             if(!exposureMatches)return;
             if (metered && pendingJsrSfShutterAt != 0) {
@@ -608,18 +628,19 @@ final class CameraEngine {
     }
     private void update(){if(!ready||busy||session==null)return;try{submitPreview();}catch(Exception e){status("参数未生效："+e.getMessage(),ready);}}
 
-    void focusAt(Lens selected,float x,float y,float previewAspect,Consumer<Boolean> report) {
+    void focusAt(Lens selected,float x,float y,float previewAspect,Consumer<PointFocusState> report) {
         worker.post(()->{
             if(!ready || busy || session==null || selected!=lens || shotAfterFocus!=null
                     || pendingJsrSfShutterAt!=0 || n7MeterTimeout!=null) {
-                main.post(()->report.accept(false));
+                main.post(()->report.accept(PointFocusState.UNAVAILABLE));
                 return;
             }
             Rect crop=focusCrop;
             if(crop==null)crop=lens.characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
-            if(crop==null || crop.isEmpty() || !lens.supportsTapFocus()) {
+            int mode=lens.pointFocusMode();
+            if(crop==null || crop.isEmpty() || mode==CaptureRequest.CONTROL_AF_MODE_OFF) {
                 Log.i("JCamFocus","Point AF unavailable lens="+lens.id);
-                main.post(()->report.accept(false));
+                main.post(()->report.accept(PointFocusState.UNAVAILABLE));
                 return;
             }
             RectF visible=new RectF(crop);
@@ -630,29 +651,39 @@ final class CameraEngine {
             int left=Math.max(crop.left,Math.min(crop.right-size,Math.round(visible.left+x*visible.width()-size/2f)));
             int top=Math.max(crop.top,Math.min(crop.bottom-size,Math.round(visible.top+y*visible.height()-size/2f)));
             MeteringRectangle region=new MeteringRectangle(left,top,size,size,MeteringRectangle.METERING_WEIGHT_MAX);
-            boolean replaceTap=tapFocus!=null;
+            boolean cancelOldLock=tapFocus!=null && !tapFocus.continuous();
             clearFocus();
-            tapFocus=new TapFocus(region,report);
+            tapFocus=new TapFocus(region,mode,report);
             try {
                 apply(repeating);
                 repeating.setTag(tapFocus);
-                CaptureRequest cancel=null;
-                if(replaceTap){
-                    repeating.set(CaptureRequest.CONTROL_AF_TRIGGER,CaptureRequest.CONTROL_AF_TRIGGER_CANCEL);
-                    cancel=repeating.build();
+                if(tapFocus.continuous()) {
+                    // START would lock AF-C. CANCEL restarts passive scanning in the new region.
+                    if(lens.requestKeys.contains(CaptureRequest.CONTROL_AF_TRIGGER)) {
+                        repeating.set(CaptureRequest.CONTROL_AF_TRIGGER,CaptureRequest.CONTROL_AF_TRIGGER_CANCEL);
+                        session.capture(repeating.build(),previewCallback,worker);
+                    }
+                } else {
+                    CaptureRequest cancel=null;
+                    if(cancelOldLock) {
+                        repeating.set(CaptureRequest.CONTROL_AF_TRIGGER,CaptureRequest.CONTROL_AF_TRIGGER_CANCEL);
+                        cancel=repeating.build();
+                    }
+                    repeating.set(CaptureRequest.CONTROL_AF_TRIGGER,CaptureRequest.CONTROL_AF_TRIGGER_START);
+                    CaptureRequest start=repeating.build();
+                    if(cancel==null)session.capture(start,previewCallback,worker);
+                    else session.captureBurst(Arrays.asList(cancel,start),previewCallback,worker);
                 }
-                repeating.set(CaptureRequest.CONTROL_AF_TRIGGER,CaptureRequest.CONTROL_AF_TRIGGER_START);
-                CaptureRequest start=repeating.build();
-                if(cancel==null)session.capture(start,previewCallback,worker);
-                else session.captureBurst(Arrays.asList(cancel,start),previewCallback,worker);
-                repeating.set(CaptureRequest.CONTROL_AF_TRIGGER,CaptureRequest.CONTROL_AF_TRIGGER_IDLE);
+                setIfAvailable(repeating,CaptureRequest.CONTROL_AF_TRIGGER,CaptureRequest.CONTROL_AF_TRIGGER_IDLE);
                 submitPreview();
                 worker.postDelayed(focusTimeout,2000);
-                Log.i("JCamFocus","START lens="+lens.id+" region="+region);
+                reportPointFocus(tapFocus,PointFocusState.SEARCHING,null);
+                Log.i("JCamFocus","POINT lens="+lens.id+" mode="+mode+" region="+region);
             } catch(CameraAccessException|RuntimeException failure) {
-                repeating.set(CaptureRequest.CONTROL_AF_TRIGGER,CaptureRequest.CONTROL_AF_TRIGGER_IDLE);
-                finishTapFocus(false);
-                Log.w("JCamFocus","Could not trigger autofocus",failure);
+                setIfAvailable(repeating,CaptureRequest.CONTROL_AF_TRIGGER,CaptureRequest.CONTROL_AF_TRIGGER_IDLE);
+                restorePreviewFocus();
+                main.post(()->report.accept(PointFocusState.UNAVAILABLE));
+                Log.w("JCamFocus","Could not apply point autofocus",failure);
             }
         });
     }
@@ -665,7 +696,7 @@ final class CameraEngine {
     }
 
     private void restorePreviewFocus() {
-        boolean cancel=tapFocus!=null;
+        boolean cancel=tapFocus!=null && !tapFocus.continuous();
         clearFocus();
         if(!ready || busy || session==null)return;
         if(!cancel){update();return;}
@@ -684,15 +715,49 @@ final class CameraEngine {
         }
     }
 
-    private void finishTapFocus(boolean locked) {
+    private void observePointFocus(Integer afState,Integer lensState) {
         TapFocus tap=tapFocus;
-        if(tap==null || !tap.scanning)return;
-        tap.scanning=false;
+        boolean moving=Objects.equals(lensState,CaptureResult.LENS_STATE_MOVING);
+        if(tap.continuous()) {
+            if(Objects.equals(afState,CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED) && !moving) {
+                reportPointFocus(tap,PointFocusState.FOCUSED,afState);
+                releasePointFocusWait(tap);
+            } else if(Objects.equals(afState,CaptureResult.CONTROL_AF_STATE_PASSIVE_UNFOCUSED) && !moving) {
+                reportPointFocus(tap,PointFocusState.UNFOCUSED,afState);
+                releasePointFocusWait(tap);
+            } else if(tap.state!=PointFocusState.UNFOCUSED || moving
+                    || Objects.equals(afState,CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN)) {
+                reportPointFocus(tap,PointFocusState.SEARCHING,afState);
+            }
+        } else if(tap.waiting) {
+            if(Objects.equals(afState,CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED) && !moving) {
+                reportPointFocus(tap,PointFocusState.FOCUSED,afState);
+                releasePointFocusWait(tap);
+            } else if(Objects.equals(afState,CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED)) {
+                pointFocusTimedOut();
+            }
+        }
+    }
+
+    private void reportPointFocus(TapFocus tap,PointFocusState state,Integer afState) {
+        if(tap.state==state)return;
+        tap.state=state;
+        main.post(()->tap.result.accept(state));
+        Log.i("JCamFocus","POINT_STATE lens="+lens.id+" state="+state+" af="+afState+" distance="+observedFocus);
+    }
+
+    private void pointFocusTimedOut() {
+        TapFocus tap=tapFocus;
+        if(tap==null)return;
+        reportPointFocus(tap,PointFocusState.UNFOCUSED,null);
+        if(!tap.continuous())restorePreviewFocus();
+        releasePointFocusWait(tap);
+    }
+
+    private void releasePointFocusWait(TapFocus tap) {
+        if(!tap.waiting && shotAfterFocus==null)return;
+        tap.waiting=false;
         worker.removeCallbacks(focusTimeout);
-        main.post(()->tap.result.accept(locked));
-        Log.i("JCamFocus","RESULT lens="+lens.id+" focused="+locked+" distance="+observedFocus+" state="+tap.lastState+
-                " elapsedMs="+(SystemClock.elapsedRealtime()-tap.startedAt));
-        if(!locked)restorePreviewFocus();
         runShotAfterFocus();
     }
 
@@ -741,9 +806,12 @@ final class CameraEngine {
 
     private void captureAfterFocus(Runnable shot) {
         if(shotAfterFocus!=null)return;
-        if((tapFocus==null || !tapFocus.scanning) && (focusHold==null || focusHold.settled))shot.run();
+        boolean pointPending=tapFocus!=null && (tapFocus.waiting
+                || (tapFocus.continuous() && tapFocus.state==PointFocusState.SEARCHING));
+        if(!pointPending && (focusHold==null || focusHold.settled))shot.run();
         else {
             shotAfterFocus=shot;
+            if(pointPending && !worker.hasCallbacks(focusTimeout))worker.postDelayed(focusTimeout,1500);
             if(focusHold!=null && !worker.hasCallbacks(focusSettleTimeout))worker.postDelayed(focusSettleTimeout,1500);
         }
     }
@@ -754,7 +822,30 @@ final class CameraEngine {
         setIfAvailable(request,CaptureRequest.CONTROL_AF_REGIONS,null);
         request.set(CaptureRequest.LENS_FOCUS_DISTANCE,diopters);
     }
-    void manualExposure(boolean on,int requestedIso,long requestedTime){worker.post(()->{if(lens==null)return;if(manual&&!on)metered=false;manual=on&&lens.manual();Range<Integer> ir=lens.characteristics.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE);Range<Long> tr=lens.characteristics.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE);iso=ir==null?requestedIso:ir.clamp(requestedIso);exposure=Math.min(lens.maxShutter(),tr==null?requestedTime:tr.clamp(requestedTime));update();});}
+
+    private void applyCaptureFocus(CaptureRequest.Builder request,float distance) {
+        // Freeze the settled preview distance only on capture requests, not the AF-C preview.
+        if(focusHold==null && (tapFocus==null || tapFocus.continuous()) && lens.maxDiopters()>0)
+            applyFixedFocus(request,distance);
+    }
+    void manualExposure(boolean on,int requestedIso,long requestedTime){worker.post(()->{
+        if(lens==null||busy)return;
+        if(manual&&!on)metered=false;
+        manual=on&&lens.manual();
+        Range<Integer> ir=lens.characteristics.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE);
+        Range<Long> tr=lens.characteristics.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE);
+        iso=ir==null?requestedIso:ir.clamp(requestedIso);
+        exposure=Math.min(lens.maxShutter(),tr==null?requestedTime:tr.clamp(requestedTime));
+        update();
+    });}
+    void setMeteringOptions(ExposureMetering mode, boolean baseIso) {
+        worker.post(()->{
+            if(busy)return;
+            meteringMode=mode;
+            forceBaseIso=baseIso;
+            update();
+        });
+    }
     void setEv(int index){worker.post(()->{if(lens==null)return;Range<Integer> r=lens.characteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE);int next=r==null?0:r.clamp(index);if(next!=ev)metered=false;ev=next;update();});}
     void setFocus(boolean manual,float diopters){worker.post(()->{
         if(lens==null)return;
@@ -779,23 +870,44 @@ final class CameraEngine {
     private boolean publishingBurst;
     private CaptureStyles.Shot captureStyle;
     private long latestCaptureTimestamp;
+    private static final String BASE_ISO_UNAVAILABLE="当前镜头未提供可用的最低模拟 ISO，未拍摄";
+    private static final String BURST_METERING_UNAVAILABLE="RAW 高光测光仅适用于单帧 RAW 和 JSR N7；请切换系统自动";
+    private static final String BASE_ISO_MISMATCH="相机未返回指定的 ISO，未保存";
+
+    private int stillIso(int plannedIso) {
+        int fixed=forceBaseIso?lens.baseIso():0;
+        return fixed>0?fixed:plannedIso;
+    }
+
+    private boolean actualBaseIso(CaptureResult result) {
+        return !forceBaseIso || Objects.equals(result.get(CaptureResult.SENSOR_SENSITIVITY),lens.baseIso());
+    }
+
+    private String burstMeteringBlock(boolean n7) {
+        if (forceBaseIso && lens.baseIso()==0) return BASE_ISO_UNAVAILABLE;
+        if (meteringMode==ExposureMetering.STANDARD) return null;
+        if (!n7) return BURST_METERING_UNAVAILABLE;
+        return manual?"RAW 高光测光需要自动曝光，请先恢复自动":null;
+    }
     private boolean canStartExposure(){
         if(!ready||busy||session==null)return false;
+        if(forceBaseIso&&lens.baseIso()==0){status(BASE_ISO_UNAVAILABLE,true);return false;}
         if(lens.manual()&&!manual&&!metered){status("等待自动测光，请再按一次快门",true);return false;}
         return true;
     }
     private AutoExposure autoExposure(){
         Range<Long> shutterRange=lens.characteristics.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE);
         Range<Integer> isoRange=lens.characteristics.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE);
-        return AutoExposure.fromMeter(observedExposure, observedIso, lens.autoShutterLimitNs(),
-                shutterRange.getLower(), shutterRange.getUpper(), isoRange.getLower(), isoRange.getUpper());
+        long limit=forceBaseIso?Math.max(lens.autoShutterLimitNs(),lens.maxShutter()):lens.autoShutterLimitNs();
+        return AutoExposure.fromMeter(observedExposure, observedIso, limit,
+                shutterRange.getLower(), shutterRange.getUpper(), isoRange.getLower(), stillIso(isoRange.getUpper()));
     }
     private long applyStillExposure(CaptureRequest.Builder request){
         return applyStillExposure(request, manual?null:autoExposure());
     }
     private long applyStillExposure(CaptureRequest.Builder request, AutoExposure planned){
         long shutter=manual?exposure:planned.shutterNs;
-        int sensitivity=manual?iso:planned.iso;
+        int sensitivity=stillIso(manual?iso:planned.iso);
         request.set(CaptureRequest.CONTROL_AE_MODE,CaptureRequest.CONTROL_AE_MODE_OFF);
         request.set(CaptureRequest.SENSOR_EXPOSURE_TIME,shutter);
         request.set(CaptureRequest.SENSOR_SENSITIVITY,sensitivity);
@@ -869,6 +981,8 @@ final class CameraEngine {
         if (busy) return "相机正在拍摄，请稍后再按快门";
         if (burstWriting) return "上一组 RAW 正在合成，请稍后再拍";
         if (!nightAvailable) return "当前镜头的 RAW 会话不支持夜景";
+        String meteringBlock=burstMeteringBlock(false);
+        if (meteringBlock!=null) return meteringBlock;
         if (lens.manual() && !manual && !metered) return "夜景正在自动测光，请稍后再按快门";
         return null;
     }
@@ -883,6 +997,9 @@ final class CameraEngine {
             }
         } else if (!canStartExposure()) {
             return;
+        } else if (burstMeteringBlock(false)!=null) {
+            status(burstMeteringBlock(false),true);
+            return;
         } else if (!vivoHdrAvailable || burstWriting) {
             status(vivoHdrAvailable ? "上一组 RAW 正在合成" : "当前镜头不支持 " + modeName + " 连拍", true);
             return;
@@ -890,7 +1007,7 @@ final class CameraEngine {
         try {
             AutoExposure planned = manual ? null : autoExposure();
             long baseTime = manual ? exposure : planned.shutterNs;
-            int baseIso = manual ? iso : planned.iso;
+            int baseIso = stillIso(manual ? iso : planned.iso);
             Range<Integer> gainRange = lens.characteristics.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE);
             Range<Long> timeRange = lens.characteristics.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE);
             long shutterLimit = lens.maxShutter();
@@ -908,8 +1025,7 @@ final class CameraEngine {
             request.addTarget(reader.getSurface());
             apply(request);
             request.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF);
-            if (focusHold==null && tapFocus==null && lens.maxDiopters()>0)
-                applyFixedFocus(request, observedFocus);
+            applyCaptureFocus(request,observedFocus);
             if (Boolean.TRUE.equals(lens.characteristics.get(CameraCharacteristics.CONTROL_AWB_LOCK_AVAILABLE)))
                 setIfAvailable(request, CaptureRequest.CONTROL_AWB_LOCK, true);
             if (night) {
@@ -1012,6 +1128,7 @@ final class CameraEngine {
             failCapture("AIHDR 测光 RAW 缺少有效曝光");
             return;
         }
+        if (!actualBaseIso(result)) { failCapture(BASE_ISO_MISMATCH); return; }
         long started = SystemClock.elapsedRealtime();
         try {
             VivoHdrMeter.Stats stats = VivoHdrMeter.sample(meter.image, lens.characteristics, result);
@@ -1093,11 +1210,15 @@ final class CameraEngine {
         int[] accepted = new int[scheduled.length];
         int acceptedCount = 0;
         List<CaptureRequest> requests = new ArrayList<>(scheduled.length);
+        int fixedIso = forceBaseIso ? lens.baseIso() : 0;
+        Range<Long> times = lens.characteristics.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE);
         for (int i = 0; i < scheduled.length; i++) {
             int marker = scheduled[i];
             VivoHdrSchedule.CameraExposure shot = exposures[i];
             if (shot == null) continue;
-            applyVivoHdrExposure(request, shot.timeNs, shot.iso);
+            long time = fixedIso > 0 ? AutoExposure.shutterAtIso(shot.timeNs, shot.iso, fixedIso,
+                    times.getLower(), lens.maxShutter()) : shot.timeNs;
+            applyVivoHdrExposure(request, time, fixedIso > 0 ? fixedIso : shot.iso);
             request.setTag(acceptedCount);
             accepted[acceptedCount++] = marker;
             requests.add(request.build());
@@ -1116,6 +1237,13 @@ final class CameraEngine {
                 CaptureResult actual = physicalResult(result);
                 if (actual == null) {
                     failCapture(modeName + " 缺少物理传感器结果");
+                    return;
+                }
+                if (!actualBaseIso(actual)) {
+                    vivoHdrBurst = null; // Do not recover a burst that failed the strict ISO lock.
+                    batch.close();
+                    try { s.abortCaptures(); } catch (CameraAccessException | IllegalStateException ignored) {}
+                    failCapture(BASE_ISO_MISMATCH);
                     return;
                 }
                 try {
@@ -1206,7 +1334,13 @@ final class CameraEngine {
             if (n7) failN7Capture("相机还未就绪，请重试");
             return;
         }
-        if (!jsrSfAvailable) {
+        String meteringBlock=burstMeteringBlock(n7);
+        if (meteringBlock!=null) {
+            if (n7) failN7Capture(meteringBlock);
+            status(meteringBlock,true);
+            return;
+        }
+        if (!(n7 ? n7Available : jsrSfAvailable)) {
             if (n7) failN7Capture("当前 RAW 输出不支持 N7 连拍");
             status("当前镜头的 RAW 不支持 JSR-SF 连拍", true);
             return;
@@ -1229,10 +1363,13 @@ final class CameraEngine {
             if (n7) failN7Capture("相机还未就绪，请重试");
             return;
         }
-        if (n7 && !manual && previewSurface != null && previewReadback.compareAndSet(false, true)) {
+        if (n7 && meteringMode!=ExposureMetering.STANDARD) {
+            busy = true;
+            beginHighlightCapture(shutterAt);
+        } else if (n7 && !manual && previewSurface != null && previewReadback.compareAndSet(false, true)) {
             meterN7Highlights(shutterAt);
         } else {
-            submitJsrSfBurst(shutterAt, tca, artifact, n7, 1.0);
+            submitJsrSfBurst(shutterAt, tca, artifact, n7, 1.0, null);
         }
     }
 
@@ -1274,24 +1411,30 @@ final class CameraEngine {
         worker.removeCallbacks(n7MeterTimeout);
         n7MeterTimeout = null;
         if (session == meteredSession && canStartExposure())
-            captureAfterFocus(() -> submitJsrSfBurst(shutterAt, false, false, true, scale));
+            captureAfterFocus(() -> submitJsrSfBurst(shutterAt, false, false, true, scale, null));
         else failN7Capture("N7 测光中断，请重试");
     }
 
-    private void submitJsrSfBurst(long shutterAt, boolean tca, boolean artifact, boolean n7, double highlightScale) {
+    private void submitJsrSfBurst(long shutterAt, boolean tca, boolean artifact, boolean n7, double highlightScale,
+                                  JsrSfBurst.N7MeteredExposure rawMetering) {
         String mode = n7 ? "N7 V5" : "JSR-SF";
+        String meteringBlock=burstMeteringBlock(n7);
+        if (meteringBlock!=null) { failCapture(meteringBlock); return; }
         try {
             CaptureRequest.Builder request = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
             request.addTarget(reader.getSurface());
             apply(request);
             AutoExposure n7Untrimmed = null;
             long exposureNs;
-            if (n7 && !manual) {
+            if (rawMetering != null) {
+                // Replay the accepted request, not the HAL's rounded exposure as a new request.
+                exposureNs = applyStillExposure(request, rawMetering.requested);
+            } else if (n7 && !manual) {
                 AutoExposure base = autoExposure();
                 Range<Long> shutterRange = lens.characteristics.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE);
                 Range<Integer> isoRange = lens.characteristics.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE);
                 AutoExposure exposure = base.recoverN7Underexposure(observedExposure, observedIso,
-                        lens.maxShutter(), isoRange.getUpper());
+                        lens.maxShutter(), stillIso(isoRange.getUpper()));
                 AutoExposure planned = exposure.withHighlightHeadroom(highlightScale, shutterRange.getLower(), isoRange.getLower());
                 if (exposure.ratioTo(planned.shutterNs, planned.iso) > 1.0) n7Untrimmed = exposure;
                 exposureNs = applyStillExposure(request, planned);
@@ -1303,9 +1446,7 @@ final class CameraEngine {
             if (minBurstFrameDuration > 0) {
                 setIfAvailable(request, CaptureRequest.SENSOR_FRAME_DURATION, Math.max(minBurstFrameDuration, exposureNs));
             }
-            if (focusHold==null && tapFocus==null && lens.maxDiopters()>0) {
-                applyFixedFocus(request, observedFocus);
-            }
+            applyCaptureFocus(request,rawMetering==null?observedFocus:rawMetering.focusDistance);
             if (Boolean.TRUE.equals(lens.characteristics.get(CameraCharacteristics.CONTROL_AWB_LOCK_AVAILABLE))) {
                 setIfAvailable(request, CaptureRequest.CONTROL_AWB_LOCK, true);
             }
@@ -1319,10 +1460,11 @@ final class CameraEngine {
                 reader.getWidth(), reader.getHeight()) : null;
             JsrSfBurst batch = new JsrSfBurst(lens.characteristics, rawOrientation(), shutterAt, latestCaptureTimestamp,
                 tca, artifact, n7, spool);
+            batch.n7MeteredExposure = rawMetering;
             batch.n7UntrimmedExposure = n7Untrimmed;
             if (n7 && !manual) {
                 android.util.Rational step = lens.characteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP);
-                batch.n7AutoEv = step == null || !step.isFinite() ? 0.0 : ev * step.doubleValue();
+                batch.n7AutoEv = rawMetering != null || step == null || !step.isFinite() ? 0.0 : ev * step.doubleValue();
             }
             sfBurst = batch;
             busy = true;
@@ -1339,6 +1481,12 @@ final class CameraEngine {
                     CaptureResult actual = physicalResult(result);
                     if (actual == null) {
                         failCapture("JSR-SF 缺少物理传感器拍摄结果");
+                        return;
+                    }
+                    if (!actualBaseIso(actual)) { failCapture(BASE_ISO_MISMATCH); return; }
+                    if (rawMetering != null && (!Objects.equals(actual.get(CaptureResult.SENSOR_EXPOSURE_TIME), rawMetering.actual.shutterNs)
+                            || !Objects.equals(actual.get(CaptureResult.SENSOR_SENSITIVITY), rawMetering.actual.iso))) {
+                        failCapture("N7 连拍曝光与 RAW 测光结果不一致，未保存");
                         return;
                     }
                     try {
@@ -1502,6 +1650,18 @@ final class CameraEngine {
                     .put("shutterToDngSavedMs", merged == null ? JSONObject.NULL
                         : (SystemClock.elapsedRealtimeNanos() - batch.shutterAt) / 1e6)
                     .put("previewExposureScale", batch.n7PreviewExposureScale);
+                JsrSfBurst.N7MeteredExposure meter = batch.n7MeteredExposure;
+                if (meter != null) {
+                    metrics.put("exposureMetering", meter.mode.name())
+                            .put("forcedBaseIso", meter.forcedBaseIso == 0 ? JSONObject.NULL : meter.forcedBaseIso)
+                            .put("requestedExposureNs", meter.requested.shutterNs).put("requestedIso", meter.requested.iso)
+                            .put("meteredExposureNs", meter.actual.shutterNs).put("meteredIso", meter.actual.iso)
+                            .put("burstExposureNs", batch.results[0].get(CaptureResult.SENSOR_EXPOSURE_TIME))
+                            .put("burstIso", batch.results[0].get(CaptureResult.SENSOR_SENSITIVITY))
+                            .put("rawClippedSamples", meter.stats.clipped).put("rawMeteredSamples", meter.stats.samples)
+                            .put("rawMeterWhite", meter.stats.white).put("rawMeterFrames", meter.frames)
+                            .put("rawClippingLimit", meter.mode.allowedClipped(meter.stats.samples));
+                }
                 RawStore.audit(context, "n7-capture.json", metrics);
             } catch (Exception error) { Log.w(tag, "Capture metrics", error); }
             String outcome = message;
@@ -1514,6 +1674,84 @@ final class CameraEngine {
         return lens.id.equals(lens.openId) ? result : result.getPhysicalCameraResults().get(lens.id);
     }
 
+    private static final class HighlightCapture {
+        final ExposureMetering mode;
+        final ExposureMetering.Search search;
+        final long n7ShutterAt;
+        final float focusDistance;
+        AutoExposure requested, bestRequested, bestActual;
+        Image bestImage;
+        CaptureResult bestResult;
+        RawHighlightMeter.Stats bestStats;
+
+        HighlightCapture(ExposureMetering mode, ExposureMetering.Search search, long n7ShutterAt, float focusDistance) {
+            this.mode=mode;
+            this.search=search;
+            this.n7ShutterAt=n7ShutterAt;
+            this.focusDistance=focusDistance;
+        }
+
+        void close() {
+            if(bestImage!=null)bestImage.close();
+            bestImage=null;
+        }
+    }
+
+    private void beginHighlightCapture(long n7ShutterAt) {
+        Range<Long> time=lens.characteristics.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE);
+        Range<Integer> gain=lens.characteristics.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE);
+        long limit=Math.max(lens.autoShutterLimitNs(),lens.maxShutter());
+        limit=time.clamp(limit);
+        ExposureMetering.Search search=new ExposureMetering.Search(time.getLower(),limit,gain.getLower(),
+                forceBaseIso?lens.baseIso():gain.getUpper());
+        highlightCapture=new HighlightCapture(meteringMode,search,n7ShutterAt,observedFocus);
+        submitSingleFrame(search.start(autoExposure()));
+    }
+
+    private boolean finishHighlightFrame(long shutter) throws Exception {
+        HighlightCapture capture=highlightCapture;
+        Integer actualIso=pendingResult.get(CaptureResult.SENSOR_SENSITIVITY);
+        if(actualIso==null||actualIso<=0)throw new java.io.IOException("缺少测光 RAW 的实测 ISO");
+        RawHighlightMeter.Stats stats=RawHighlightMeter.measure(pendingImage,lens.characteristics,pendingResult,
+                activeStream.maximumResolution,capture.mode);
+        boolean allowed=stats.clipped<=capture.mode.allowedClipped(stats.samples);
+        if(capture.search.observe(shutter,actualIso,allowed)) {
+            capture.bestStats=stats;
+            if(capture.n7ShutterAt!=0){
+                capture.bestRequested=capture.requested;
+                capture.bestActual=new AutoExposure(shutter,actualIso);
+                pendingImage.close();
+            }else{
+                capture.close();
+                capture.bestImage=pendingImage;
+                capture.bestResult=pendingResult;
+            }
+        }else pendingImage.close();
+        pendingImage=null;
+        pendingResult=null;
+        AutoExposure next=capture.search.next(stats.rank/(double)stats.white);
+        if(next!=null){submitSingleFrame(next);return false;}
+        if(capture.bestStats==null) {
+            failCapture(capture.mode.label+"：未找到符合高光限制的曝光，"
+                    +(capture.n7ShutterAt!=0?"未启动 N7 连拍":"未保存 DNG"));
+            return false;
+        }
+        if(capture.n7ShutterAt!=0){
+            JsrSfBurst.N7MeteredExposure metering=new JsrSfBurst.N7MeteredExposure(capture.mode,
+                    capture.bestRequested,capture.bestActual,capture.bestStats,capture.search.frames(),
+                    forceBaseIso?lens.baseIso():0,capture.focusDistance);
+            worker.removeCallbacks(captureTimeout);
+            clearPending();
+            submitJsrSfBurst(capture.n7ShutterAt,false,false,true,1.0,metering);
+            return false;
+        }
+        // Save the checked buffer itself: a separate recapture could clip after scene movement.
+        pendingImage=capture.bestImage;
+        pendingResult=capture.bestResult;
+        capture.bestImage=null;
+        return true;
+    }
+
     private int stillDegrees() {
         Integer angle = lens.characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION);
         return Math.floorMod((angle==null?0:angle)+(lens.frontFacing?-deviceDegrees:deviceDegrees),360);
@@ -1523,8 +1761,30 @@ final class CameraEngine {
         return rotated == 90 ? 6 : rotated == 180 ? 3 : rotated == 270 ? 8 : 1;
     }
     private void captureOne(CaptureStyles.Shot style){
-        if(!ready||busy||session==null)return;busy=true;status("正在采集 RAW",false);worker.postDelayed(captureTimeout,activeStream.remosaic?40000:20000);final int token=generation;final long shot=++captureSequence;
-        captureStyle = style;
+        if(!ready||busy||session==null)return;
+        boolean protect=meteringMode!=ExposureMetering.STANDARD;
+        if(protect && manual){status("RAW 高光测光需要自动曝光，请先恢复自动",true);return;}
+        if(protect && (!lens.manual() || jpegMode || lowGainReader!=null || activeStream.highResolution()
+                || !RawHighlightMeter.supports(activeStream.format))){
+            status("当前输出不支持 RAW 高光测光，请切换普通 RAW 或系统自动",true);return;
+        }
+        busy=true;
+        captureStyle=style;
+        if(protect)beginHighlightCapture(0);
+        else submitSingleFrame(manual||!lens.manual()?null:autoExposure());
+    }
+
+    private void submitSingleFrame(AutoExposure planned){
+        final int token=generation;
+        final long shot=++captureSequence;
+        if(highlightCapture!=null)highlightCapture.requested=planned;
+        String prefix=highlightCapture!=null&&highlightCapture.n7ShutterAt!=0?"N7 · ":"";
+        status(highlightCapture==null?"正在采集 RAW":prefix+highlightCapture.mode.label+" · 正在检测 RAW 高光（"
+                +(highlightCapture.search.frames()+1)+"/"+ExposureMetering.Search.MAX_FRAMES+"）",false);
+        if(highlightCapture==null||highlightCapture.search.frames()==0){
+            worker.removeCallbacks(captureTimeout);
+            worker.postDelayed(captureTimeout,activeStream.remosaic?40000:20000);
+        }
         try{
             CaptureRequest.Builder request=createRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);request.addTarget(reader.getSurface());apply(request);
             if(lowGainReader!=null)request.addTarget(lowGainReader.getSurface());
@@ -1533,7 +1793,14 @@ final class CameraEngine {
                 if (activeStream.previewInMaximumMode) request.addTarget(previewSurface);
             }
             if(jpegMode){setIfAvailable(request,CaptureRequest.JPEG_ORIENTATION,stillDegrees());setIfAvailable(request,CaptureRequest.JPEG_QUALITY,(byte)97);}
-            if(lens.manual())applyStillExposure(request);
+            if(lens.manual()){
+                long exposureNs=applyStillExposure(request,planned);
+                if(highlightCapture!=null&&highlightCapture.n7ShutterAt!=0&&minBurstFrameDuration>0)
+                    setIfAvailable(request,CaptureRequest.SENSOR_FRAME_DURATION,Math.max(minBurstFrameDuration,exposureNs));
+            }
+            if(highlightCapture!=null)applyCaptureFocus(request,highlightCapture.focusDistance);
+            if(highlightCapture!=null&&Boolean.TRUE.equals(lens.characteristics.get(CameraCharacteristics.CONTROL_AWB_LOCK_AVAILABLE)))
+                setIfAvailable(request,CaptureRequest.CONTROL_AWB_LOCK,true);
             session.capture(request.build(),new CameraCaptureSession.CaptureCallback(){
                 public void onCaptureStarted(CameraCaptureSession s,CaptureRequest r,long timestamp,long frameNumber){if(s==session)latestCaptureTimestamp=Math.max(latestCaptureTimestamp,timestamp);}
                 public void onCaptureCompleted(CameraCaptureSession s,CaptureRequest r,TotalCaptureResult result){
@@ -1555,6 +1822,9 @@ final class CameraEngine {
                     tryWrite();
                 }
                 public void onCaptureFailed(CameraCaptureSession s,CaptureRequest r,CaptureFailure f){if(token==generation&&shot==captureSequence&&busy)failCapture("拍摄失败，请重试");}
+                public void onCaptureBufferLost(CameraCaptureSession s,CaptureRequest r,Surface target,long frame){
+                    if(token==generation&&shot==captureSequence&&busy)failCapture("缺少拍摄 RAW，请重试");
+                }
             },worker);
         }catch(Exception e){failCapture("拍摄失败："+e.getMessage());}
     }
@@ -1594,6 +1864,7 @@ final class CameraEngine {
         if(expected==null){failCapture("缺少 RAW 时间戳，未保存");return;}
         if(pendingImage.getTimestamp()<expected){pendingImage.close();pendingImage=null;return;}
         if(pendingImage.getTimestamp()!=expected){failCapture("RAW 与拍摄结果不匹配，未保存");return;}
+        if(!actualBaseIso(pendingResult)){failCapture(BASE_ISO_MISMATCH);return;}
         if(remosaicInputResult!=null){submitRemosaic(expected);return;}
         DualGainProfile dual=output.profile==null?null:output.profile.dualGain;
         if(dual!=null){
@@ -1605,13 +1876,23 @@ final class CameraEngine {
         if(shutter==null||shutter<=0){
             failCapture("缺少有效的实测快门，本帧未保存");return;
         }
-        worker.removeCallbacks(captureTimeout);status("正在保存原始 DNG",false);
+        HighlightCapture highlight=highlightCapture;
         try{
+            if(highlight!=null&&!finishHighlightFrame(shutter))return;
+            worker.removeCallbacks(captureTimeout);status(jpegMode?"正在保存原图":"正在保存原始 DNG",false);
             CaptureStyles.Shot style = captureStyle;
             String instant = CaptureStyles.instantPreset(style.style);
             RawStore.Saved saved;
             if(dual!=null)saved=RawStore.writeDualGain(context,pendingImage,pendingLowGain,lens.characteristics,pendingResult,rawOrientation(),dual);
             else saved=jpegMode?RawStore.writeJpeg(context,pendingImage,pendingResult):RawStore.write(context,pendingImage,lens.characteristics,pendingResult,rawOrientation(),instant==null&&!activeStream.highResolution(),activeStream.highResolution());
+            saved.metadata.put("exposureMetering",highlight==null?(manual?"MANUAL":ExposureMetering.STANDARD.name()):highlight.mode.name());
+            saved.metadata.put("forcedBaseIso",forceBaseIso?lens.baseIso():JSONObject.NULL);
+            if(highlight!=null){
+                RawHighlightMeter.Stats stats=highlight.bestStats;
+                saved.metadata.put("rawClippedSamples",stats.clipped).put("rawMeteredSamples",stats.samples)
+                        .put("rawMeterWhite",stats.white).put("rawMeterFrames",highlight.search.frames());
+                saved.metadata.put("rawClippingLimit",highlight.mode.allowedClipped(stats.samples));
+            }
             saved.metadata.put("sensorOutput",output.id);
             saved.metadata.put("maximumResolution",activeStream.maximumResolution);
             saved.metadata.put("hardwareRemosaic",remosaicSubmitted);
@@ -1632,12 +1913,12 @@ final class CameraEngine {
             saved.metadata.put("actualAwbMode",pendingResult.get(CaptureResult.CONTROL_AWB_MODE)).put("actualWbGains",String.valueOf(pendingResult.get(CaptureResult.COLOR_CORRECTION_GAINS))).put("requested5000K",requested5000K).put("deviceDegrees",deviceDegrees).put("exposureNs",pendingResult.get(CaptureResult.SENSOR_EXPOSURE_TIME)).put("iso",pendingResult.get(CaptureResult.SENSOR_SENSITIVITY));android.util.Log.i("JCamCapture","SAVED "+saved.metadata.toString());RawStore.audit(context,"last-capture.json",saved.metadata);
             boolean rawSaved = !jpegMode;
             android.util.Rational evStep = lens.characteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP);
-            double jpegAutoEv = manual ? Double.NaN : evStep == null || !evStep.isFinite() ? 0.0 : ev * evStep.doubleValue();
+            double jpegAutoEv = manual || highlight!=null ? Double.NaN : evStep == null || !evStep.isFinite() ? 0.0 : ev * evStep.doubleValue();
             main.post(()->{
                 if (rawSaved) developSingle(saved, style, instant, jpegAutoEv);
                 listener.saved(saved);
             });
-            clearPending();status(rawSaved?"已保存原始 DNG":"原图已保存",ready);update();
+            clearPending();status(highlight!=null?highlight.mode.label+" · 已保存原始 DNG":rawSaved?"已保存原始 DNG":"原图已保存",ready);update();
         }catch(Exception e){failCapture("保存失败："+e.getMessage());}
     }
 
@@ -1710,7 +1991,12 @@ final class CameraEngine {
         batch.close();
     }
 
-    private void clearPending(){if(pendingImage!=null)pendingImage.close();if(pendingLowGain!=null)pendingLowGain.close();pendingImage=null;pendingLowGain=null;pendingResult=null;remosaicInputResult=null;remosaicTimestamp=null;remosaicSubmitted=false;captureStyle=null;busy=false;}
+    private void clearPending(){
+        if(highlightCapture!=null){highlightCapture.close();highlightCapture=null;}
+        if(pendingImage!=null)pendingImage.close();if(pendingLowGain!=null)pendingLowGain.close();
+        pendingImage=null;pendingLowGain=null;pendingResult=null;remosaicInputResult=null;
+        remosaicTimestamp=null;remosaicSubmitted=false;captureStyle=null;busy=false;
+    }
     void close(){worker.post(this::closeWorker);}
     private void clearVivoHdrMetering() {
         if (vivoHdrMetering != null) vivoHdrMetering.closeImage();
@@ -1727,6 +2013,7 @@ final class CameraEngine {
             vivoHdrBurst = null;
         }
         vivoHdrAvailable = false;
+        n7Available = false;
         nightAvailable = false;
         generation++;activeTexture=null;ready=false;jsrSfAvailable=false;sfBurst=null;publishingBurst=false;latestCaptureTimestamp=0;
         clearFocus();shotAfterFocus=null;focusCrop=null;

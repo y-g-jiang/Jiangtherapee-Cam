@@ -33,16 +33,16 @@ constexpr float Floor = 1e-6f;
 struct alignas(16) U4 { U x, y, z, w; };
 struct alignas(16) I4 { int x, y, z, w; };
 struct alignas(16) F4 { float x, y, z, w; };
-struct Lowpass { U4 image; I4 region, hregion; };
+struct Lowpass { U4 image; I4 region, hregion; U4 rawWindow; };
 struct Inputs {
     U4 image, flowGrid, window, query;
     I4 expected;
-    U4 order;
+    U4 order, rawWindow;
 };
 struct FrameParameters { F4 alpha, beta, model0, model2; };
-struct Unfold { U4 image, flowGrid, query, origin, cfa; };
+struct Unfold { U4 image, flowGrid, query, origin, cfa, rawWindow; };
 struct FillUp { U4 fine, coarse; F4 scale; };
-struct Norm { U4 dims, image, query, map, cfa, order; F4 alpha, beta, white; };
+struct Norm { U4 dims, image, query, map, cfa, order; F4 alpha, beta, white; U4 rawWindow; };
 struct Finish { U4 dimensions, crop; F4 noise, white; };
 struct Position { float x, y; };
 struct Rect { U x, y, w, h; };
@@ -71,6 +71,92 @@ public:
     void* data = MAP_FAILED;
 private:
     size_t bytes;
+};
+
+// GPU input is one haloed window of the decoded, disk-backed FP32 burst.
+class RawTiles {
+    struct Frame {
+        Mapping raw, kinds;
+        Frame(const std::string& path, size_t sites)
+            : raw(path + ".f32", sites * sizeof(float)), kinds(path + ".u8", sites) {}
+    };
+
+public:
+    RawTiles(Brpx& gpu, U width, U height, const std::string& root, U frames,
+             const std::vector<U>& sources, bool sample)
+        : gpu(gpu), w(width), h(height), frames(frames), sample(sample) {
+        const size_t sites = size_t(w) * h;
+        if (sample) {
+            const Mapping raw(root + "/raw.f32", frames * sites * sizeof(float));
+            const Mapping kinds(root + "/kinds.u8", frames * sites);
+            values.emplace(gpu.buffer(frames * sites * sizeof(float), raw.data));
+            flags.emplace(gpu.buffer(frames * sites, kinds.data));
+            window = {0, 0, w, h};
+        } else {
+            for (const U source : sources)
+                mappings.push_back(std::make_unique<Frame>(root + "/" + std::to_string(source), sites));
+        }
+    }
+
+    Buffer makeGuide(U4 shape) {
+        const size_t bytes = size_t(w) * h * sizeof(float);
+        auto guide = gpu.buffer(bytes);
+        if (sample) gpu.call("n7v5_steer_guide", w, h, raw(), guide, shape);
+        else {
+            auto reference = gpu.buffer(bytes, mappings.front()->raw.data);
+            gpu.call("n7v5_steer_guide", w, h, reference, guide, shape);
+        }
+        return guide;
+    }
+
+    U4 load(Rect q, U margin) {
+        if (sample) return window;
+        const U x = q.x > margin ? q.x - margin : 0;
+        const U y = q.y > margin ? q.y - margin : 0;
+        const U tw = std::min(w, q.x + q.w + margin) - x;
+        const U th = std::min(h, q.y + q.h + margin) - y;
+        if (x == window.x && y == window.y && tw == window.z && th == window.w) return window;
+
+        const auto started = Clock::now();
+        const size_t sites = size_t(tw) * th;
+        if (sites > capacity) {
+            values.reset();
+            flags.reset();
+            values.emplace(gpu.buffer(frames * sites * sizeof(float)));
+            flags.emplace(gpu.buffer(frames * sites));
+            tileRaw.resize(sites);
+            tileKinds.resize(sites);
+            capacity = sites;
+        }
+        for (U f = 0; f < frames; ++f) {
+            const auto* raw = static_cast<const float*>(mappings[f]->raw.data);
+            const auto* kinds = static_cast<const uint8_t*>(mappings[f]->kinds.data);
+            for (U row = 0; row < th; ++row) {
+                const size_t src = size_t(y + row) * w + x, dst = size_t(row) * tw;
+                std::copy_n(raw + src, tw, tileRaw.data() + dst);
+                std::copy_n(kinds + src, tw, tileKinds.data() + dst);
+            }
+            gpu.write(*values, tileRaw.data(), sites * sizeof(float), f * sites * sizeof(float));
+            gpu.write(*flags, tileKinds.data(), sites, f * sites);
+        }
+        uploadMs += 1000 * aihdr::seconds(started);
+        return window = {x, y, tw, th};
+    }
+
+    const Buffer& raw() const { return *values; }
+    const Buffer& kinds() const { return *flags; }
+    double uploadMs = 0;
+
+private:
+    Brpx& gpu;
+    const U w, h, frames;
+    const bool sample;
+    U4 window{};
+    size_t capacity = 0;
+    std::optional<Buffer> values, flags;
+    std::vector<std::unique_ptr<Frame>> mappings;
+    std::vector<float> tileRaw;
+    std::vector<uint8_t> tileKinds;
 };
 
 template <class T>
@@ -165,8 +251,8 @@ Flow readClassic(const std::string& root, U w, U h, U frames, std::vector<U>& so
     for (size_t f = 0; f < sourceIndices.size(); ++f)
         std::memcpy(result.shifts.data() + f * grid, bytes + frames + sourceIndices[f] * grid * sizeof(Position),
                     grid * sizeof(Position));
-    const size_t plane = size_t(w / 2) * (h / 2);
-    result.reliability.assign(sourceIndices.size() * plane, 1.f);
+    // Classic registration reports only accepted frames; their reliability is uniformly 1.
+    result.reliability = {1.f};
     fitFlow(result, w, h);
     return result;
 }
@@ -253,11 +339,10 @@ class Pipeline {
 
 public:
     Pipeline(Brpx& gpu, Inference& net, U width, U height, U4 cfa, const float* noise,
-             const Buffer& raw, const Buffer& kinds, const Flow& registration,
-             const Buffer& flow, const Buffer& reliability)
+             RawTiles& tiles, const Flow& registration, const Buffer& flow, const Buffer& reliability)
         : gpu(gpu), net(net), w(width), h(height), frames(U(registration.accepted.size())),
-          cfa(cfa), order(phaseOrder(cfa)), raw(raw), kinds(kinds),
-          registration(registration), flow(flow), reliability(reliability) {
+          cfa(cfa), order(phaseOrder(cfa)), tiles(tiles), registration(registration),
+          flow(flow), reliability(reliability), uniformReliability(registration.reliability.size() == 1) {
         std::array<float, 4> a{}, b{};
         for (U f = 0; f < frames; ++f) {
             const float* values = noise + 8 * f;
@@ -271,8 +356,7 @@ public:
         };
         alphaRgb = rgb(a);
         betaRgb = rgb(b);
-        guide = floats(size_t(w) * h);
-        gpu.call("n7v5_steer_guide", w, h, raw, guide, U4{w, h, order.y, order.z});
+        guide = tiles.makeGuide({w, h, order.y, order.z});
     }
 
 private:
@@ -289,25 +373,26 @@ private:
         const U sr = std::min(sw, x0 + fw + displacement()), sb = std::min(sh, y0 + fh + displacement());
         const U hy = sy > 4 ? sy - 4 : 0, hb = std::min(sh, sb + 4);
         const U ew = sr - sx, eh = sb - sy;
-        const U4 image{w, h, frames, 0};
+        const U4 image{w, h, frames, uniformReliability};
         const I4 expected{int(sx), int(sy), int(ew), int(eh)};
+        const U4 rawWindow = loadRaw(q);
         auto available = floats(frames * 4 * cellPlane), censored = floats(frames * 4 * cellPlane);
         auto frameInputs = gpu.hostBuffer(size_t(std::max(1u, frames - 1)) * 17 * mapPlane * sizeof(float));
         {
             const auto& horizontal = workspace(lowpassHorizontal, size_t(frames) * 8 * ew * (hb - hy));
             const auto& lowpass = workspace(lowpassVertical, size_t(frames) * 4 * ew * eh);
-            const Lowpass p{image, expected, {int(hy), int(hb-hy), 0, 0}};
-            gpu.dispatch("n7v5_lowpass_h", ew, hb-hy, frames*4, raw, kinds, horizontal, p);
+            const Lowpass p{image, expected, {int(hy), int(hb-hy), 0, 0}, rawWindow};
+            gpu.dispatch("n7v5_lowpass_h", ew, hb-hy, frames*4, tiles.raw(), tiles.kinds(), horizontal, p);
             gpu.dispatch("n7v5_lowpass_v", ew, eh, frames*4, horizontal, lowpass, p);
             Inputs args{image, {gw, gh, w, h}, {x0, y0, fw, fh}, {(q.x-fx)/2, (q.y-fy)/2, pw, ph},
-                        expected, order};
+                        expected, order, rawWindow};
             FrameParameters frameArgs[MaxFrames];
             for (U f = 0; f < frames; ++f) {
                 const auto& m = registration.affine[f];
                 frameArgs[f] = {alpha[f], beta[f], {m[0], m[1], m[2], m[3]}, {m[4], m[5], 0, 0}};
             }
             auto frameParameters = gpu.buffer(frames * sizeof(FrameParameters), frameArgs);
-            gpu.call("n7v5_frame_inputs_f32", fw, fh, raw, kinds, flow, reliability, lowpass,
+            gpu.call("n7v5_frame_inputs_f32", fw, fh, tiles.raw(), tiles.kinds(), flow, reliability, lowpass,
                      frameInputs, available, censored, frameParameters, args);
         }
         return {fx, fy, fw, fh, std::move(available), std::move(censored), std::move(frameInputs)};
@@ -342,8 +427,9 @@ private:
         }
         gpu.call("n7v5_steer_gradient", q.w + 3, q.h + 3, guide, *steerGradient, U4{w, h, 0, 0}, query);
         gpu.call("n7v5_steer_precision", q.w + 1, q.h + 1, *steerGradient, *steerPrecision, query);
-        const Unfold up{{w, h, frames, 3}, {gw, gh, fw, fh}, query, {fx, fy, 0, 0}, cfa};
-        gpu.call("n7v5_unfold", x2, y2, raw, kinds, flow, confidence, offset, *steerPrecision,
+        const U4 rawWindow = loadRaw(q);
+        const Unfold up{{w, h, frames, 3}, {gw, gh, fw, fh}, query, {fx, fy, 0, 0}, cfa, rawWindow};
+        gpu.call("n7v5_unfold", x2, y2, tiles.raw(), tiles.kinds(), flow, confidence, offset, *steerPrecision,
                  weight, sum, mx, my, clipping, up);
         auto physical = fill(sum, weight, q);
         auto packed = floats(3*cellPlane), cellAmp = floats(cellPlane), base = floats(3*cellPlane);
@@ -354,11 +440,11 @@ private:
         }
         const auto& [stats, aux] = *tensors[slot];
         const Norm norm{{pw, ph, net.cells, net.cells}, {w, h, frames, 1}, {q.x, q.y, (q.x-fx)/2, (q.y-fy)/2},
-                        {fw, fh, 1, 0}, cfa, order, alphaRgb, betaRgb, {1, 1, 1, 0}};
+                        {fw, fh, 1, uniformReliability}, cfa, order, alphaRgb, betaRgb, {1, 1, 1, 0}, rawWindow};
         gpu.call("n7v5_norm_pack", pw, ph, physical, packed, cellAmp, norm);
         gpu.call("n7v5_norm_base_amp", pw, ph, packed, cellAmp, base, amp, sigma, norm);
         gpu.call("n7v5_norm_statistics_f32", padded, padded, physical, weight, sum, mx, my, clipping, base, amp, stats, norm);
-        gpu.call("n7v5_norm_auxiliary_f32", net.cells, net.cells, raw, kinds, reliability, available, censored,
+        gpu.call("n7v5_norm_auxiliary_f32", net.cells, net.cells, tiles.raw(), tiles.kinds(), reliability, available, censored,
                  confidence, physical, base, amp, sigma, aux, valid, norm);
         return {std::move(physical), std::move(amp), std::move(sigma), std::move(valid), slot};
     }
@@ -431,9 +517,10 @@ private:
     Inference& net;
     const U w, h, frames;
     const U4 cfa, order;
-    const Buffer &raw, &kinds;
+    RawTiles& tiles;
     const Flow& registration;
     const Buffer &flow, &reliability;
+    const bool uniformReliability;
     F4 alpha[MaxFrames], beta[MaxFrames], alphaRgb, betaRgb;
     std::optional<Prepared> prepared;
     std::optional<Features> ahead;
@@ -446,6 +533,11 @@ private:
 
     static double elapsed(Clock::time_point start) { return 1000 * aihdr::seconds(start); }
     U displacement() const { return U(std::ceil(registration.maxDisplacement)) / 2 + 3; }
+    U4 loadRaw(Rect q) {
+        // FrameCheck extends the query by 8 sensor pixels, then lowpass reads another 4 Bayer cells.
+        // displacement() also covers bilinear taps, the learned ±0.5-pixel offset, and unfold taps.
+        return tiles.load(q, 16 + 2 * displacement());
+    }
     Buffer floats(size_t count, const float* data = nullptr) { return gpu.buffer(count*sizeof(float), data); }
 
     const Buffer& workspace(Scratch& scratch, size_t count) {
@@ -631,45 +723,29 @@ extern "C" JNIEXPORT jdoubleArray JNICALL Java_com_prismraw_camera_N7Job_runNati
         std::scoped_lock lock(gpuMutex);
         auto& gpu=gpuEngine(jtext(env,kernels));
         Inference net(env,model,cells);
-        auto input=gpu.buffer(capturedFrames*sites*sizeof(float));
-        auto censor=gpu.buffer(capturedFrames*sites);
-        double uploadMs = 0;
+        __android_log_print(ANDROID_LOG_INFO, "JCamN7", "OpenCL max buffer: %llu bytes",
+                            static_cast<unsigned long long>(gpu.maxBufferBytes()));
         if (sample) {
             motion.accepted.assign(capturedFrames,1);
             motion.shifts=readFile<Position>(root+"/flow.f32", capturedFrames*gw*gh);
             motion.reliability=readFile<float>(root+"/reliability.f32", capturedFrames*sites/4);
             fitFlow(motion,w,h);
-            Mapping values(root+"/raw.f32", capturedFrames*sites*sizeof(float));
-            Mapping kinds(root+"/kinds.u8", capturedFrames*sites);
-            gpu.write(input,values.data,capturedFrames*sites*sizeof(float));
-            gpu.write(censor,kinds.data,capturedFrames*sites);
         } else {
-            const auto uploadStarted = Clock::now();
-            for (U f=0; f<capturedFrames; ++f) {
-                const std::string name=root+"/"+std::to_string(f);
-                Mapping raw(name+".f32",sites*sizeof(float)), kinds(name+".u8",sites);
-                gpu.write(input,raw.data,sites*sizeof(float),f*sites*sizeof(float));
-                gpu.write(censor,kinds.data,sites,f*sites);
-            }
-            uploadMs = 1000*aihdr::seconds(uploadStarted);
             auto await = env->GetMethodID(env->GetObjectClass(self),"awaitAlignment","()V");
             require(await != nullptr,"N7 alignment callback missing");
             env->CallVoidMethod(self,await);
             require(!env->ExceptionCheck(),"Classic NEON registration failed");
             motion=readClassic(root,w,h,capturedFrames,sourceIndices);
             for (U f=0; f<sourceIndices.size(); ++f) {
-                const U source=sourceIndices[f];
-                if (source == f) continue;
-                // Source indices are increasing, so each whole-frame copy moves downward.
-                std::copy_n(noise+8*source,8,noise+8*f);
-                gpu.moveWithin(input,source*sites*sizeof(float),f*sites*sizeof(float),sites*sizeof(float));
-                gpu.moveWithin(censor,source*sites,f*sites,sites);
+                const U source = sourceIndices[f];
+                if (source != f) std::copy_n(noise+8*source,8,noise+8*f);
             }
         }
+        RawTiles tiles(gpu,w,h,root,U(motion.accepted.size()),sourceIndices,sample);
         const double prepare=1000*aihdr::seconds(started);
         auto flow=gpu.buffer(motion.shifts.size()*sizeof(Position),motion.shifts.data());
         auto reliability=gpu.buffer(motion.reliability.size()*sizeof(float),motion.reliability.data());
-        Pipeline pipeline(gpu,net,w,h,layout,noise,input,censor,motion,flow,reliability);
+        Pipeline pipeline(gpu,net,w,h,layout,noise,tiles,motion,flow,reliability);
         const auto progress=env->GetMethodID(env->GetObjectClass(self),"progress","(II)V");
         const U total=((w+Core-1)/Core)*((h+Core-1)/Core);
         U completed=0;
@@ -735,7 +811,7 @@ extern "C" JNIEXPORT jdoubleArray JNICALL Java_com_prismraw_camera_N7Job_runNati
                        dngWriteMs,double(dngClipped),n7::DngRaster::Offset,n7::DngRaster::Black,
                         n7::DngRaster::Scale,n7::DngRaster::White,calibration.exposure,double(calibration.mapCount),
                        calibration.darktableEv,calibration.meterSamples,renderCpuMs,renderWaitMs,
-                       pipeline.lookaheadWaitMs,uploadMs};
+                       pipeline.lookaheadWaitMs,tiles.uploadMs};
         auto result=env->NewDoubleArray(std::size(values));
         env->SetDoubleArrayRegion(result,0,std::size(values),values);
         return result;

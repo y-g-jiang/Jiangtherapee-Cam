@@ -84,6 +84,12 @@ public:
         return value.empty() ? std::string{} : std::string(value.data());
     }
 
+    uint64_t maxBufferBytes() const {
+        uint64_t bytes = 0;
+        checked(device_info(device, 0x1010, sizeof(bytes), &bytes, nullptr), "max allocation size");
+        return bytes;
+    }
+
     void build(const std::string& path, std::initializer_list<const char*> names,
                const std::string& options = "-cl-std=CL1.2") {
         std::ifstream file(path);
@@ -112,7 +118,7 @@ public:
     Buffer buffer(size_t bytes, const void* source = nullptr) {
         int status = 0;
         auto memory = create_buffer(context, source ? 33 : 1, bytes, const_cast<void*>(source), &status);
-        checked(status, "buffer allocation");
+        if (status) checked(status, "buffer allocation (" + std::to_string(bytes) + " bytes)");
         return Buffer(memory, release_buffer);
     }
 
